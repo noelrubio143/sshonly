@@ -39,6 +39,10 @@ cat > "$BUILD_DIR/gomux.go" <<'GOEOF'
 //         " /dropbear-ws"                                -> ws-dropbear (2095)
 //         everything else                                -> ws-stunnel  (700)
 //
+// applock: while /etc/vpnlock.d holds at least one *.key, raw SSH (port 22 target) is
+// refused - SSH accounts only work through a payload that carries a valid X-Pass key
+// (checked by ws-stunnel / ws-dropbear). Re-checked every 2s, no restart needed.
+//
 // Build:  go mod init gomux && go build -ldflags "-s -w" -o gomux .
 // Test on other ports:  ./gomux -http :9080 -tls :9443
 // Normal run uses the defaults (:80 / :443).
@@ -209,7 +213,29 @@ func (s *certStore) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return s.cert, nil
 }
 
+// lockState caches "is applock on?" (/etc/vpnlock.d has at least one *.key) for 2s.
+var lockState struct {
+	sync.Mutex
+	at time.Time
+	on bool
+}
+
+func isLocked() bool {
+	lockState.Lock()
+	defer lockState.Unlock()
+	if time.Since(lockState.at) > 2*time.Second {
+		m, _ := filepath.Glob("/etc/vpnlock.d/*.key")
+		lockState.on = len(m) > 0
+		lockState.at = time.Now()
+	}
+	return lockState.on
+}
+
 func relay(c net.Conn, addr string) {
+	if addr == sshAddr && isLocked() {
+		c.Close() // locked: raw SSH is refused, a payload with X-Pass is required
+		return
+	}
 	d, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		log.Println("dial", addr, err)
