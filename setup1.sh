@@ -125,6 +125,26 @@ wget -q https://raw.githubusercontent.com/noelrubio143/sshonly/main/sshws/insshw
 dos2unix insshws.sh
 bash insshws.sh
 
+# Itabi ang installer ng gomux at ws proxy para ma-rebuild ng sshonly-update kapag nabago ang source
+install -D -m 755 ins-gomux.sh /usr/local/share/sshonly/ins-gomux.sh
+install -D -m 755 insshws.sh /usr/local/share/sshonly/insshws.sh
+
+# sshonly-update: auto-update ng mga script (kapag may bago o binago sa repo)
+if curl -fsSL https://raw.githubusercontent.com/noelrubio143/sshonly/main/update.sh -o /usr/local/bin/sshonly-update \
+    && sed -i 's/\r$//' /usr/local/bin/sshonly-update && chmod +x /usr/local/bin/sshonly-update; then
+    :
+else
+    echo -e "${Yellow}[!] Hindi na-download ang update.sh${NC}"
+fi
+
+# ===== APP LOCK (SSH accounts gagana lang kung may secret key ang payload; isang key kada account) =====
+if curl -fsSL https://raw.githubusercontent.com/noelrubio143/sshonly/main/applock.sh -o /usr/local/bin/applock \
+    && sed -i 's/\r$//' /usr/local/bin/applock && chmod +x /usr/local/bin/applock; then
+    bash /usr/local/bin/applock on || echo -e "${Yellow}[!] Hindi na-on ang app lock. I-run: applock on${NC}"
+else
+    echo -e "${Yellow}[!] Hindi na-download ang applock.sh${NC}"
+fi
+
 # Slipstream is intentionally NOT installed/configured here anymore.
 # ssh-vpn.sh (run above) already downloads the script straight to its
 # permanent home at /usr/local/bin/slipstream-rust-deploy, so menu
@@ -157,6 +177,9 @@ systemctl is-active --quiet ssh && echo "✓ SSH: OK" || echo "✗ SSH: FAILED"
 
 echo ""
 echo -e "${Green}✓ Installation complete!${NC}"
+echo ""
+echo "App lock: $(applock status 2>/dev/null)"
+echo "Mga key: applock list    |    Update: sshonly-update"
 echo ""
 
 # Cleanup and reboot
