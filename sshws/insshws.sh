@@ -23,8 +23,11 @@ cat > "$BUILD_DIR/main.go" <<'GOEOF'
 //   - reads the first packet (HTTP payload), answers 101, relays to target
 //   - X-Real-Host header selects the target (default 127.0.0.1:22)
 //   - X-Split: reads one more packet and discards it
-//   - PASS empty: only 127.0.0.1 / localhost targets allowed (else 403)
-//   - PASS set: X-Pass header must match (else 400 WrongPass!)
+//   - applock: while /etc/vpnlock.d has *.key files (one key per account/reseller), the
+//     X-Pass header must match one of them (else 400 WrongPass!), raw SSH without a
+//     payload is refused and targets stay localhost only. Keys are re-read every 2s and
+//     the account name of the key used is logged ("applock: key=NAME ip=IP").
+//     No key files = lock off: only 127.0.0.1 / localhost targets allowed (else 403)
 //   - idle timeout 180s (Python: 60 x 3s)
 //   - listens on bind:port, port can be positional ("ws-dropbear 2095") or -p
 //
@@ -40,8 +43,11 @@ import (
 	"flag"
 	"log"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -49,11 +55,65 @@ import (
 const (
 	bufLen      = 4096 * 4
 	idleTimeout = 180 * time.Second
-	pass        = "" // X-Pass password (empty = only localhost targets allowed)
 	response    = "HTTP/1.1 101 Switching Protocols\r\nContent-Length: 104857600000\r\n\r\n"
 )
 
 var defaultHost = "127.0.0.1:22"
+
+// ---------------------------------------------------------------- applock keys
+
+const lockDir = "/etc/vpnlock.d"
+
+var (
+	keyMu   sync.Mutex
+	keyAt   time.Time
+	keyMap  map[string]string // key -> account name
+	useSeen = map[string]time.Time{}
+)
+
+// lockKeys returns key -> account name, re-read from lockDir at most every 2s.
+// An empty map means the lock is OFF.
+func lockKeys() map[string]string {
+	keyMu.Lock()
+	defer keyMu.Unlock()
+	if keyMap != nil && time.Since(keyAt) < 2*time.Second {
+		return keyMap
+	}
+	m := map[string]string{}
+	files, _ := filepath.Glob(filepath.Join(lockDir, "*.key"))
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		k := strings.TrimSpace(string(b))
+		if k == "" {
+			continue
+		}
+		m[k] = strings.TrimSuffix(filepath.Base(f), ".key")
+	}
+	keyMap, keyAt = m, time.Now()
+	return m
+}
+
+// logUse notes which account's key was used (once per account+IP every 10 minutes).
+func logUse(name string, c net.Conn) {
+	ip := c.RemoteAddr().String()
+	if h, _, err := net.SplitHostPort(ip); err == nil {
+		ip = h
+	}
+	id := name + "|" + ip
+	keyMu.Lock()
+	defer keyMu.Unlock()
+	if t, ok := useSeen[id]; ok && time.Since(t) < 10*time.Minute {
+		return
+	}
+	if len(useSeen) > 5000 {
+		useSeen = map[string]time.Time{}
+	}
+	useSeen[id] = time.Now()
+	log.Printf("applock: key=%s ip=%s", name, ip)
+}
 
 // findHeader returns the value of "Name: value\r\n", or "" if missing.
 func findHeader(head []byte, name string) string {
@@ -138,12 +198,16 @@ func handle(c net.Conn) {
 		c.Read(buf) // discard the second packet, like the Python version
 	}
 
-	if pass != "" {
-		if findHeader(first, "X-Pass") != pass {
+	if keys := lockKeys(); len(keys) > 0 {
+		name, ok := keys[findHeader(first, "X-Pass")]
+		if !ok {
+			logUse("WRONGKEY", c)
 			c.Write([]byte("HTTP/1.1 400 WrongPass!\r\n\r\n"))
 			return
 		}
-	} else if !isLocalTarget(hostPort) {
+		logUse(name, c)
+	}
+	if !isLocalTarget(hostPort) {
 		c.Write([]byte("HTTP/1.1 403 Forbidden!\r\n\r\n"))
 		return
 	}
